@@ -1,10 +1,20 @@
 # ThreeJSPaperLens
 
+**Live demo:** https://paperlens.sudarshantechlabs.com
+
 ![License: MIT](https://img.shields.io/badge/license-MIT-green) ![three.js r170](https://img.shields.io/badge/three.js-r170-black) ![WebGL](https://img.shields.io/badge/platform-WebGL-blue)
 
 > A brass magnifying glass that follows your pointer across a newspaper in tiny print, rendered live with three.js.
 
 ThreeJSPaperLens is a single-page WebGL piece. A full newspaper page, with a blackletter masthead, a lead story, a halftone photo and an In Brief column, lies on a worn wooden desk and is set too small to read. Move the magnifying glass over it and the words grow, bend at the rim and pick up thin colour fringes, while the glass throws a soft shadow and a bright focused spot onto the paper.
+
+## Screenshots
+
+![ThreeJSPaperLens screenshot 1](screenshots/screenshot-1.jpg)
+![ThreeJSPaperLens screenshot 2](screenshots/screenshot-2.jpg)
+![ThreeJSPaperLens screenshot 3](screenshots/screenshot-3.jpg)
+![ThreeJSPaperLens screenshot 4](screenshots/screenshot-4.jpg)
+![ThreeJSPaperLens screenshot 5](screenshots/screenshot-5.jpg)
 
 ## Overview
 
@@ -55,6 +65,22 @@ Requirements: a current browser with WebGL 2, an internet connection, and a stat
 - Fonts: UnifrakturMaguntia, Playfair Display and Source Serif 4 from Google Fonts
 - HDRI and textures in `textures/`: [Poly Haven Studio](https://polyhaven.com/a/poly_haven_studio) and [Wood Table Worn](https://polyhaven.com/a/wood_table_worn) from [Poly Haven](https://polyhaven.com/) (CC0)
 - Node checks in `checks/` run against three.js r170 (MIT), fetched into `checks/vendor/` and not committed
+
+## Deployment
+
+Deployed to **Cloudflare Pages**, connected to this GitHub repo, at
+**https://paperlens.sudarshantechlabs.com**. Every push to `main` deploys automatically.
+
+| Setting | Value |
+| --- | --- |
+| Production branch | `main` |
+| Framework preset | None |
+| Build command | (empty, there is no build) |
+| Build output directory | `/` |
+
+`_headers` adds the security headers. There is no `_redirects`: it is one page with no routes.
+
+**Visit counter.** `functions/api/visits.js` is a Cloudflare Pages Function at `/api/visits` (GET reads, POST adds one). The page counts one visit per browser per day and shows the total in the top-right corner. The count is stored in the shared D1 database `sudarshantechlabs-visits`, bound to the Pages project as `DB`, in the row `paperlens`; the table creates itself. Without the binding, or on a local server, the counter simply stays hidden.
 
 ## License
 
