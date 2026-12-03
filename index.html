@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Paper Lens</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=UnifrakturMaguntia&family=Playfair+Display:wght@700;900&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<style>
+[hidden] { display: none !important; }
+/* Layout: the newspaper lies on a worn wooden desk and nearly fills the screen; a brass magnifying glass follows the pointer; one zoom chip bottom-right, one hint bottom-left. Single light look by choice: newsprint. */
+:root {
+  --paper: #f3eee4;
+  --ink: #1d1a16;
+  --ink-dim: rgba(29, 26, 22, .62);
+  --chip: rgba(255, 252, 245, .78);
+  --edge: rgba(29, 26, 22, .16);
+  --brass: #9a7438;
+  --font-ui: "Source Serif 4", Georgia, "Times New Roman", serif;
+  color-scheme: light;
+}
+html, body { height: 100%; }
+body { background: var(--paper); color: var(--ink); font-family: var(--font-ui); overflow: hidden; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: none; }
+.chip {
+  position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  display: flex; align-items: center; gap: 6px; padding: 6px; border-radius: 999px;
+  background: var(--chip); border: 1px solid var(--edge);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+.chip button {
+  width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--edge); background: transparent;
+  font: 600 1rem/1 var(--font-ui); color: var(--ink); cursor: pointer;
+}
+.chip button:hover { border-color: var(--brass); color: var(--brass); }
+.chip button:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.chip output { min-width: 3.2em; text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hint {
+  position: fixed; left: 16px; bottom: calc(22px + env(safe-area-inset-bottom, 0px)); margin: 0;
+  max-width: calc(100% - 200px); font-size: .82rem; font-style: italic; color: var(--ink-dim); pointer-events: none;
+}
+.nogl { position: fixed; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center; color: var(--ink-dim); }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A newspaper page in tiny print on a worn wooden desk, with a brass magnifying glass that follows the pointer and enlarges the words under it."></canvas>
+<div class="chip" role="group" aria-label="Magnification">
+  <button type="button" id="zoom-out" aria-label="Less magnification">−</button>
+  <output id="zoom-v" aria-live="polite">2.4×</output>
+  <button type="button" id="zoom-in" aria-label="More magnification">+</button>
+</div>
+<p class="hint">Move the glass over the page · scroll or use − / + to change the magnification</p>
+<div class="nogl" id="nogl" hidden>This page needs WebGL. Turn on hardware acceleration in your browser, then reload.</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+const canvas = document.getElementById('c');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+} catch (err) {
+  document.getElementById('nogl').hidden = false;
+  throw err;
+}
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+renderer.setPixelRatio(DPR);
+renderer.toneMapping = THREE.NeutralToneMapping;
+// The photo lights the paper to about 1.18; this brings it back to the approved newsprint tone.
+renderer.toneMappingExposure = 0.85;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;   // one shadow pass per frame, shared by both renders below
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf3eee4);
+
+/* ---------- light: a real photographed room ----------
+   Poly Haven "Poly Haven Studio" (CC0): a 360° HDR photo of a bright room with a desk, big windows and ceiling
+   lamps. It lights the paper, the desk and the brass, and its windows and lamps are what the glass and the rim
+   reflect. The desk lies flat and the camera looks straight down, so the photo is turned until its ceiling is
+   above the desk (world +z) and its brightest lamp sits to the upper left, where the approved look had its light.
+   Artifacts do not serve .hdr files, so it travels as base64 text and goes to RGBELoader as a blob. */
+const ENV_ROT = new THREE.Euler(Math.PI / 2, 0, -Math.PI / 2);
+scene.environmentRotation.copy(ENV_ROT);
+// The matrix three.js applies to a world direction before it looks the photo up (WebGLMaterials, r170).
+const envLookup = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-ENV_ROT.x, -ENV_ROT.y, -ENV_ROT.z));
+
+// Photo direction (y up) of a light in the HDR -> the same direction in this scene.
+function lampInWorld(photoDir, lookup) {
+  return photoDir.clone().applyMatrix4(lookup.clone().transpose()).normalize();
+}
+// Where light from direction `lamp` through a point `height` above the paper lands, relative to that point.
+function focusOffset(lamp, height) {
+  return new THREE.Vector2(-lamp.x / lamp.z * height, -lamp.y / lamp.z * height);
+}
+
+// The brightest ceiling lamp in the photo (brightest 0.05% of its pixels, hdr-check.mjs), 47° up.
+const LAMP_PHOTO = new THREE.Vector3(-0.5093, 0.7376, 0.4433);
+const LAMP = lampInWorld(LAMP_PHOTO, envLookup);
+const key = new THREE.DirectionalLight(0xfff4e8, 1.2);
+key.position.copy(LAMP).multiplyScalar(20);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.left = key.shadow.camera.bottom = -8;
+key.shadow.camera.right = key.shadow.camera.top = 8;
+key.shadow.camera.near = 1;
+key.shadow.camera.far = 40;
+key.shadow.bias = -0.0004;
+scene.add(key);
+
+const CAM_Z = 10;
+const cam = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
+cam.position.set(0, 0, CAM_Z);
+const PAGE = 1;   // camera layer for the things the lens looks at
+key.layers.enable(PAGE);   // three.js only uses lights on the camera's layers, and the page pass needs the lamp and its shadow
+
+/* ---------- the newspaper, drawn into a canvas ---------- */
+const STORY = [
+  'For as long as people have read small print, they have reached for a curve of glass. Long before spectacles, scribes in medieval Europe laid reading stones, polished domes of glass or rock crystal, straight onto the page and watched the letters swell beneath them.',
+  'The idea is older than the tool. Around the year 1015, Ibn al-Haytham finished his Book of Optics in Cairo, describing how light travels in straight lines and bends as it passes from one material into another. Two and a half centuries later, Roger Bacon wrote in his Opus Majus that a segment of a glass sphere, laid on letters, makes them appear larger.',
+  'Spectacles followed in northern Italy near the end of the thirteenth century, and the reading glass on a handle became an ordinary object on desks and counters. The rule behind all of them waited until 1621, when Willebrord Snellius found the law of refraction: the sines of the angles on either side of a surface keep a fixed ratio, set by the two materials.',
+  'A magnifying glass is that law put to work twice. Light from the page enters the curved face, bends toward the thick centre, leaves through the second face and bends again. To the eye it seems to come from a larger page, further away. Hold the glass closer to the paper and the effect softens; lift it and the letters grow until, past the focal point, they turn upside down.',
+  'The edges tell the rest of the story. Glass bends blue light a little more than red, so near the rim the letters gain thin coloured fringes, and the outer zone stretches the page more than the middle. Lens makers spent centuries grinding those faults away. A cheap reading glass still shows them, and they are the reason a magnified line looks alive.',
+  'Today most reading is done on screens that can enlarge text with a gesture. The curved glass has not gone away. It sits in phone cameras, in eyeglasses, in the jeweller\'s loupe and in the stamp collector\'s drawer, doing exactly what the reading stone did: taking a little light from a small thing and handing it to the eye at a size we can use.',
+];
+const BRIEFS = [
+  ['Crown glass', 'Common optical glass bends light by about one and a half times as much as air. Its refractive index, near 1.52, sets how strongly a lens of a given curve can magnify.'],
+  ['Focal point', 'A simple magnifier works best with the page just inside its focal length. Move it further away and the image flips and blurs.'],
+  ['Colour fringes', 'Chromatic aberration comes from dispersion: each colour has its own refractive index, so each comes to a slightly different focus.'],
+  ['Reading stones', 'Medieval readers slid a smooth dome of glass along the line. It needed no frame and no handle, and it could not be dropped far.'],
+  ['Weather', 'Clear and bright. Good light for reading at the window, and for burning a small hole in a leaf with a careful hand.'],
+];
+const SERIF = '"Source Serif 4", Georgia, "Times New Roman", serif';
+const DISPLAY = '"Playfair Display", Georgia, serif';
+const BLACKLETTER = '"UnifrakturMaguntia", "Old English Text MT", Georgia, serif';
+
+function wrapLines(g, text, width) {
+  const words = text.split(' ');
+  const lines = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (g.measureText(test).width > width && line) { lines.push(line); line = w; } else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+// Lay text into a column, top to bottom; returns the y where it stopped.
+function setColumn(g, paragraphs, x, y, width, bottom, size, lead) {
+  g.font = `400 ${size}px ${SERIF}`;
+  let i = 0;
+  while (y < bottom) {
+    const para = paragraphs[i % paragraphs.length];
+    const lines = wrapLines(g, para, width);
+    for (let k = 0; k < lines.length && y < bottom; k++) {
+      // Justify every line but the last of a paragraph, as newspapers do.
+      const words = lines[k].split(' ');
+      const last = k === lines.length - 1 || words.length < 2;
+      if (last) g.fillText(lines[k], x, y);
+      else {
+        const natural = g.measureText(lines[k].replace(/ /g, '')).width;
+        const gap = (width - natural) / (words.length - 1);
+        let cx = x;
+        for (const w of words) { g.fillText(w, cx, y); cx += g.measureText(w).width + gap; }
+      }
+      y += lead;
+    }
+    y += lead * 0.4;
+    i++;
+  }
+  return y;
+}
+function paintPaper(g, W, H) {
+  // Newsprint: warm off-white, faint fibre speckle, a soft centre fold.
+  g.fillStyle = '#f3eee4';
+  g.fillRect(0, 0, W, H);
+  for (let i = 0; i < W * H / 900; i++) {
+    g.fillStyle = `rgba(120, 100, 70, ${Math.random() * 0.06})`;
+    g.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 2, 1);
+  }
+  const fold = g.createLinearGradient(0, H * 0.48, 0, H * 0.52);
+  fold.addColorStop(0, 'rgba(90, 70, 40, 0)');
+  fold.addColorStop(0.5, 'rgba(90, 70, 40, 0.07)');
+  fold.addColorStop(1, 'rgba(90, 70, 40, 0)');
+  g.fillStyle = fold;
+  g.fillRect(0, H * 0.48, W, H * 0.04);
+
+  const M = W * 0.04;                         // outer margin
+  const ink = '#1d1a16';
+  g.fillStyle = ink;
+  g.strokeStyle = ink;
+  g.textBaseline = 'alphabetic';
+  // Masthead
+  const mast = Math.min(W * 0.075, H * 0.12);
+  g.font = `400 ${mast}px ${BLACKLETTER}`;
+  g.textAlign = 'center';
+  g.fillText('The Daily Lens', W / 2, M + mast * 0.85);
+  let y = M + mast * 1.15;
+  g.lineWidth = Math.max(2, W / 900);
+  g.beginPath(); g.moveTo(M, y); g.lineTo(W - M, y); g.stroke();
+  const small = Math.max(14, W / 140);
+  g.font = `600 ${small}px ${SERIF}`;
+  y += small * 1.5;
+  g.textAlign = 'left';
+  g.fillText('Bangkok · Wednesday, 11 November 2026', M, y);
+  g.textAlign = 'right';
+  g.fillText('Vol. CLXXII · No. 312 · Price 20 baht', W - M, y);
+  y += small * 0.8;
+  g.lineWidth = Math.max(1, W / 2000);
+  g.beginPath(); g.moveTo(M, y); g.lineTo(W - M, y); g.stroke();
+  g.beginPath(); g.moveTo(M, y + small * 0.25); g.lineTo(W - M, y + small * 0.25); g.stroke();
+  g.textAlign = 'left';
+
+  // Columns: five on a wide page, two on a tall one. The lead story spans most of them.
+  const cols = W / H > 1.2 ? 5 : 2;
+  const gutter = W * 0.018;
+  const colW = (W - 2 * M - gutter * (cols - 1)) / cols;
+  const leadCols = cols === 5 ? 4 : 2;
+  const leadW = colW * leadCols + gutter * (leadCols - 1);
+  y += small * 2.4;
+  const top = y;
+  // Lead headline
+  let hs = Math.min(W * 0.045, H * 0.07);
+  g.font = `900 ${hs}px ${DISPLAY}`;
+  const head = wrapLines(g, 'Glass Bends the Light, and Readers Lean Closer', leadW);
+  for (const l of head) { g.fillText(l, M, y + hs * 0.8); y += hs * 1.08; }
+  const deck = Math.max(16, hs * 0.38);
+  g.font = `italic 400 ${deck}px ${SERIF}`;
+  for (const l of wrapLines(g, 'From medieval reading stones to the curve of a phone camera, the oldest trick in optics still makes small print readable', leadW)) { g.fillText(l, M, y + deck); y += deck * 1.3; }
+  y += deck * 0.6;
+  g.font = `600 ${small}px ${SERIF}`;
+  g.fillText('BY OUR SCIENCE CORRESPONDENT', M, y + small);
+  y += small * 2;
+  const bottom = H - M;
+  const body = Math.max(11, W / 150), lead = body * 1.32;
+  // Halftone photo block in the first lead column, with a caption.
+  const photoH = Math.min((bottom - y) * 0.36, colW * 0.8);
+  const px = M, py = y;
+  g.save();
+  g.beginPath(); g.rect(px, py, colW, photoH); g.clip();
+  const dot = Math.max(4, W / 420);
+  for (let yy = py; yy < py + photoH; yy += dot) for (let xx = px; xx < px + colW; xx += dot) {
+    // A soft round lens shape in halftone dots: darker toward the rim.
+    const u = (xx - px) / colW - 0.5, v = (yy - py) / photoH - 0.5, r = Math.hypot(u * 1.2, v);
+    const tone = r < 0.38 ? 0.25 + 0.6 * Math.pow(r / 0.38, 3) : 0.35 + 0.25 * Math.sin(xx * 0.01 + yy * 0.02);
+    g.beginPath(); g.arc(xx + dot / 2, yy + dot / 2, (dot / 2) * Math.min(1, tone), 0, Math.PI * 2); g.fill();
+  }
+  g.restore();
+  g.font = `italic 400 ${body * 0.92}px ${SERIF}`;
+  let cy = py + photoH + body * 1.3;
+  for (const l of wrapLines(g, 'A reading glass, photographed in a shop window. The rim stretches the street behind it.', colW)) { g.fillText(l, px, cy); cy += body * 1.15; }
+  cy += body * 0.6;
+  setColumn(g, STORY, px, cy, colW, bottom, body, lead);
+  for (let c = 1; c < leadCols; c++) setColumn(g, STORY.slice(c % STORY.length).concat(STORY.slice(0, c % STORY.length)), M + c * (colW + gutter), y, colW, bottom, body, lead);
+  // Column rules
+  g.lineWidth = Math.max(1, W / 3000);
+  for (let c = 1; c < cols; c++) {
+    const rx = M + c * (colW + gutter) - gutter / 2;
+    g.beginPath(); g.moveTo(rx, c < leadCols ? y : top); g.lineTo(rx, bottom); g.stroke();
+  }
+  // "In Brief" side column on wide pages.
+  if (cols === 5) {
+    const bx = M + leadCols * (colW + gutter);
+    let by = top;
+    g.font = `700 ${hs * 0.42}px ${DISPLAY}`;
+    g.fillText('In Brief', bx, by + hs * 0.4);
+    by += hs * 0.7;
+    for (const [t, txt] of BRIEFS) {
+      if (by > bottom - lead * 3) break;
+      g.font = `700 ${body * 1.15}px ${DISPLAY}`;
+      g.fillText(t, bx, by + body);
+      by += body * 1.6;
+      g.font = `400 ${body}px ${SERIF}`;
+      for (const l of wrapLines(g, txt, colW)) { if (by > bottom) break; g.fillText(l, bx, by + body); by += lead; }
+      by += lead * 0.8;
+      g.beginPath(); g.moveTo(bx + colW * 0.35, by); g.lineTo(bx + colW * 0.65, by); g.stroke();
+      by += lead;
+    }
+  }
+}
+
+const pageCanvas = document.createElement('canvas');
+const pageTex = new THREE.CanvasTexture(pageCanvas);
+pageTex.colorSpace = THREE.SRGBColorSpace;
+pageTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+// Matte newsprint, lit by the photo and the lamp, so the glass's real shadow falls on it.
+const page = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial({ map: pageTex, roughness: 0.92, metalness: 0 }));
+page.receiveShadow = true;
+page.layers.enable(PAGE);
+scene.add(page);
+const PAGE_FILL = 0.92;   // the page covers 92% of the view, so the desk shows round its edges
+
+/* ---------- the desk: photographed worn table planks ----------
+   Poly Haven "Wood Table Worn" (CC0): 2k colour, 1k normal (OpenGL) and 1k roughness maps, published next to
+   the page. One tile is 55 cm; the page is a broadsheet about 57 cm wide, so one tile is about 9.2 units. */
+const DESK_W = 40, DESK_H = 30, TILE = 9.2;
+const texLoader = new THREE.TextureLoader();
+function deskMap(file, srgb) {
+  const t = texLoader.load(`textures/${file}`, undefined, () => console.error(`Paper Lens: textures/${file} did not load.`));
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(DESK_W / TILE, DESK_H / TILE);
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const desk = new THREE.Mesh(new THREE.PlaneGeometry(DESK_W, DESK_H), new THREE.MeshStandardMaterial({
+  map: deskMap('wood_table_worn_diff_2k.jpg', true),
+  normalMap: deskMap('wood_table_worn_nor_gl_1k.jpg', false),
+  roughnessMap: deskMap('wood_table_worn_rough_1k.jpg', false),
+}));
+desk.position.z = -0.02;
+desk.receiveShadow = true;
+desk.layers.enable(PAGE);
+scene.add(desk);
+
+/* ---------- the bright spot the lens focuses onto the paper, inside its real shadow ---------- */
+function radialTex(stops) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  stops.forEach(([o, col]) => gr.addColorStop(o, col));
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const caustic = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
+  map: radialTex([[0, 'rgba(255,240,200,0.85)'], [0.35, 'rgba(255,230,180,0.35)'], [1, 'rgba(255,230,180,0)']]),
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+}));
+caustic.position.z = 0.02;
+caustic.layers.enable(PAGE);
+scene.add(caustic);
+
+/* ---------- the magnifying glass: brass rim, wooden handle, and a lens that samples the page ---------- */
+const rtPage = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+const lensUniforms = {
+  tPage: { value: rtPage.texture },
+  uRes: { value: new THREE.Vector2(1, 1) },
+  uLens: { value: new THREE.Vector2(0.5, 0.5) },    // lens centre on screen (0..1)
+  uBelow: { value: new THREE.Vector2(0.5, 0.5) },   // the page point under the lens, on screen
+  uRad: { value: 0.2 },                             // lens radius on screen, in units of screen height
+  uZoom: { value: 2.4 },
+  tEnv: { value: null },                            // the room photo, for the glass's reflection
+  uEnvOn: { value: 0 },
+  uEnvLookup: { value: new THREE.Matrix3().setFromMatrix4(envLookup) },
+};
+const lensMat = new THREE.ShaderMaterial({
+  uniforms: lensUniforms,
+  vertexShader: /* glsl */`void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tPage, tEnv;
+    uniform vec2 uRes, uLens, uBelow;
+    uniform float uRad, uZoom, uEnvOn;
+    uniform mat3 uEnvLookup;
+    // Equirectangular lookup, as three.js does it (u from atan(z, x), v from asin(y)).
+    vec3 room(vec3 dir) {
+      vec3 d = normalize(uEnvLookup * dir);
+      vec2 uv = vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+      return texture2D(tEnv, uv).rgb;
+    }
+    void main() {
+      vec2 uv = gl_FragCoord.xy / uRes;
+      float aspect = uRes.x / uRes.y;
+      vec2 d = uv - uLens;
+      float r = clamp(length(d * vec2(aspect, 1.0)) / uRad, 0.0, 1.0);
+      // A simple magnifier: the middle enlarges by uZoom, the outer zone stretches more (edge distortion),
+      // and blue bends a little more than red, so the rim gets thin colour fringes.
+      float stretch = 1.0 + 0.45 * r * r;
+      float fr = uZoom * (1.0 + 0.028 * r * r), fb = uZoom * (1.0 - 0.028 * r * r);
+      vec3 col;
+      col.r = texture2D(tPage, uBelow + d / fr * stretch).r;
+      col.g = texture2D(tPage, uBelow + d / uZoom * stretch).g;
+      col.b = texture2D(tPage, uBelow + d / fb * stretch).b;
+      // Glass surface: a domed normal; the real room reflects in it with glass's Fresnel (4% face-on, more toward
+      // the rim), so the lamp and windows of the photo are the highlights. The rim darkens where the glass is thick.
+      vec2 dn = d * vec2(aspect, 1.0) / uRad;
+      vec3 n = normalize(vec3(dn * 0.85, sqrt(max(0.0, 1.0 - r * r)) + 0.15));
+      float F = 0.04 + 0.96 * pow(1.0 - n.z, 5.0);
+      col *= mix(1.0, 0.82, smoothstep(0.82, 1.0, r));
+      col = mix(col, col * vec3(0.97, 1.0, 0.99), 0.5);   // very slight green of thick glass
+      col = mix(col, room(reflect(vec3(0.0, 0.0, -1.0), n)), F * uEnvOn);
+      gl_FragColor = vec4(col, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }
+  `,
+});
+lensMat.shadowSide = THREE.DoubleSide;   // the glass disc faces the lamp; its shadow is where the focused light comes from
+const glass = new THREE.Group();
+scene.add(glass);
+const lensDisc = new THREE.Mesh(new THREE.CircleGeometry(1, 128), lensMat);
+lensDisc.castShadow = true;
+glass.add(lensDisc);
+const brass = new THREE.MeshPhysicalMaterial({ color: 0xb48a4a, metalness: 1, roughness: 0.28, clearcoat: 0.4, clearcoatRoughness: 0.2 });
+const rim = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.07, 24, 160), brass);
+glass.add(rim);
+const handle = new THREE.Group();
+const ferrule = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.35, 32), brass);
+ferrule.position.y = -1.22;
+const grip = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 1.5, 8, 32), new THREE.MeshPhysicalMaterial({ color: 0x3a2214, roughness: 0.42, clearcoat: 0.6, clearcoatRoughness: 0.25 }));
+grip.position.y = -2.2;
+const cap = new THREE.Mesh(new THREE.SphereGeometry(0.11, 24, 16), brass);
+cap.position.y = -3.05;
+handle.add(ferrule, grip, cap);
+for (const m of [rim, ferrule, grip, cap]) m.castShadow = true;
+handle.rotation.z = Math.PI / 5;   // handle out to the lower right, the way a right hand holds it
+glass.add(handle);
+const LENS_Z = 1.1;
+glass.position.z = LENS_Z;
+
+fetch('textures/poly_haven_studio_1k.hdr.b64.txt')
+  .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); })
+  .then((b64) => {
+    const bin = Uint8Array.from(atob(b64.replace(/\s+/g, '')), (c) => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bin]));
+    new RGBELoader().load(url, (hdr) => {
+      hdr.mapping = THREE.EquirectangularReflectionMapping;
+      scene.environment = hdr;
+      lensUniforms.tEnv.value = hdr;
+      lensUniforms.uEnvOn.value = 1;
+      URL.revokeObjectURL(url);
+    });
+  })
+  .catch((err) => console.error('Paper Lens: textures/poly_haven_studio_1k.hdr.b64.txt did not load.', err));
+
+/* ---------- sizing ---------- */
+let view = { w: 1, h: 1 };
+let lensR = 1;
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  cam.aspect = w / h;
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld();   // the lens maths projects points before the first render, so the camera matrices must be current
+  const vh = 2 * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * CAM_Z;
+  view = { w: vh * cam.aspect, h: vh };
+  page.scale.set(view.w * PAGE_FILL, view.h * PAGE_FILL, 1);
+  rtPage.setSize(Math.floor(w * DPR), Math.floor(h * DPR));
+  renderer.getDrawingBufferSize(lensUniforms.uRes.value);
+  lensR = Math.min(view.w, view.h) * 0.16;
+  glass.scale.setScalar(lensR);
+  caustic.scale.setScalar(lensR * 0.5);
+  // The page texture: enough pixels that magnified print stays sharp.
+  const texW = Math.min(4096, Math.round(w * DPR * 2));
+  pageCanvas.width = texW;
+  pageCanvas.height = Math.round(texW * (h / w));
+  paintPaper(pageCanvas.getContext('2d'), pageCanvas.width, pageCanvas.height);
+  pageTex.dispose();
+  pageTex.needsUpdate = true;
+}
+window.addEventListener('resize', resize);
+resize();
+// Repaint once the newspaper faces load, so the canvas text is not stuck in fallback fonts.
+Promise.all([
+  document.fonts.load(`400 40px ${BLACKLETTER}`),
+  document.fonts.load(`900 40px ${DISPLAY}`),
+  document.fonts.load(`400 16px ${SERIF}`),
+  document.fonts.load(`italic 400 16px ${SERIF}`),
+]).then(resize, () => {});
+
+/* ---------- controls ---------- */
+const target = new THREE.Vector2(-0.12, 0.18);   // in view fractions; starts over the headline
+const pos = new THREE.Vector2(-0.12, 0.18);
+let lastPointer = -1e9;
+canvas.addEventListener('pointermove', (e) => {
+  target.set(e.clientX / window.innerWidth - 0.5, 0.5 - e.clientY / window.innerHeight);
+  lastPointer = performance.now();
+});
+const zoomOut = document.getElementById('zoom-out'), zoomIn = document.getElementById('zoom-in'), zoomV = document.getElementById('zoom-v');
+function setZoom(z) {
+  lensUniforms.uZoom.value = THREE.MathUtils.clamp(Math.round(z * 10) / 10, 1.4, 4.5);
+  zoomV.textContent = lensUniforms.uZoom.value.toFixed(1) + '×';
+}
+zoomOut.addEventListener('click', () => setZoom(lensUniforms.uZoom.value - 0.3));
+zoomIn.addEventListener('click', () => setZoom(lensUniforms.uZoom.value + 0.3));
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(lensUniforms.uZoom.value - Math.sign(e.deltaY) * 0.2); }, { passive: false });
+
+/* ---------- loop ---------- */
+const v3 = new THREE.Vector3();
+function toScreen(x, y, z, out) {
+  v3.set(x, y, z).project(cam);
+  return out.set(v3.x * 0.5 + 0.5, v3.y * 0.5 + 0.5);
+}
+const FOCUS = focusOffset(LAMP, LENS_Z);   // the lamp's light through the lens centre lands here, inside its shadow
+const clock = new THREE.Clock();
+let t = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const still = reduceMotion.matches;
+  if (!still) t += dt;
+  // Idle for 4 s: the glass drifts slowly across the headline and the lead story.
+  if (!still && performance.now() - lastPointer > 4000) target.set(-0.12 + Math.sin(t * 0.18) * 0.22, 0.12 + Math.sin(t * 0.13 + 1) * 0.16);
+  pos.lerp(target, still ? 1 : 1 - Math.exp(-dt * 10));
+  const x = pos.x * view.w, y = pos.y * view.h;
+  glass.position.set(x, y, LENS_Z);
+  caustic.position.set(x + FOCUS.x, y + FOCUS.y, 0.02);
+  // Screen positions the lens shader needs.
+  toScreen(x, y, LENS_Z, lensUniforms.uLens.value);
+  toScreen(x, y, 0, lensUniforms.uBelow.value);
+  const edge = new THREE.Vector2();
+  toScreen(x + lensR, y, LENS_Z, edge);
+  lensUniforms.uRad.value = (edge.x - lensUniforms.uLens.value.x) * cam.aspect;
+
+  // 1) the page alone into a texture, 2) everything to the screen.
+  renderer.shadowMap.needsUpdate = true;
+  cam.layers.set(PAGE);
+  renderer.setRenderTarget(rtPage);
+  renderer.render(scene, cam);
+  cam.layers.set(0);
+  renderer.setRenderTarget(null);
+  renderer.render(scene, cam);
+});
+</script>
+</body>
+</html>
