@@ -57,7 +57,7 @@ node shadow-check.mjs ../index.html --control   # control, exit 1: the old code,
 `glass:end` markers, with three.js r170 and applies r170's shadow-caster and depth-side rules to the
 real scene graph. It needs no GL context. Keep those two markers.
 
-A shader error only appears in the browser console, so serve the folder (`python3 -m http.server`) and ask the owner to confirm the render. Do not use browser automation, screenshots, recordings or traces unless the project owner explicitly authorizes that exact action in the current request.
+A shader error only appears in the browser console, so serve the folder (`python3 -m http.server -b 127.0.0.1`) and ask the owner to confirm the render. The bind address is not optional: `http.server` listens on every interface by default and serves dot-directories, so without it anyone on the same network can read the whole repository folder, generated local state and caches included. Do not use browser automation, screenshots, recordings or traces unless the project owner explicitly authorizes that exact action in the current request.
 
 ## Repository safety
 
