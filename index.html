@@ -118,6 +118,19 @@ function focusOffset(lamp, height) {
 // The brightest ceiling lamp in the photo (brightest 0.05% of its pixels, hdr-check.mjs), 47° up.
 const LAMP_PHOTO = new THREE.Vector3(-0.5093, 0.7376, 0.4433);
 const LAMP = lampInWorld(LAMP_PHOTO, envLookup);
+/* The HDR arrives over the network, and until it does scene.environment is null: the paper had only
+   the lamp, 0.282 of its final 1.173, so the page opened at a quarter brightness and jumped when the
+   texture landed. This ambient stands in for the photo's diffuse light until then and crossfades out
+   as the environment fades in, so there is no step. ENV_FILL is the photo's irradiance facing the
+   paper: lens-check measures the same quantity as 0.891 after the /PI that three.js applies to a
+   diffuse surface, and AmbientLight adds straight to irradiance, so it is 0.891 * PI. White where the
+   photo is faintly warm, which is close enough for half a second of crossfade. */
+const ENV_FILL = 0.891 * Math.PI;
+const ENV_FADE = 0.5;     // seconds of crossfade once the HDR lands
+const fill = new THREE.AmbientLight(0xffffff, ENV_FILL);
+scene.add(fill);
+let envFade = 0;          // 0 until the HDR lands, then ramps to 1
+let envFading = false;
 const key = new THREE.DirectionalLight(0xfff4e8, 1.2);
 key.position.copy(LAMP).multiplyScalar(20);
 key.castShadow = true;
@@ -191,6 +204,7 @@ function setColumn(g, paragraphs, x, y, width, bottom, size, lead) {
   }
   return y;
 }
+let fontsReady = false;   // set once the newspaper faces have loaded, or FONT_WAIT has passed
 function paintPaper(g, W, H) {
   // Newsprint: warm off-white, faint fibre speckle, a soft centre fold.
   g.fillStyle = '#f3eee4';
@@ -205,6 +219,12 @@ function paintPaper(g, W, H) {
   fold.addColorStop(1, 'rgba(90, 70, 40, 0)');
   g.fillStyle = fold;
   g.fillRect(0, H * 0.48, W, H * 0.04);
+
+  /* No type until the newspaper's own faces are ready. Painting in a fallback and repainting on load
+     reflowed every column in front of the reader; blank newsprint that fills with text instead reads
+     as a page still loading. fontsReady is set by the document.fonts.load promise below, which is
+     raced against a timeout so a font that never arrives still gets the text drawn. */
+  if (!fontsReady) return;
 
   const M = W * 0.04;                         // outer margin
   const ink = '#1d1a16';
@@ -449,6 +469,10 @@ glass.add(shadowGlass);
 const LENS_Z = 1.1;
 glass.position.z = LENS_Z;
 /* glass:end */
+/* The view shrinks toward the camera: at LENS_Z it is this fraction of its size at the page, z = 0.
+   Outside the markers above on purpose -- shadow-check.mjs runs that block on its own, where CAM_Z
+   does not exist. */
+const LENS_VIEW = (CAM_Z - LENS_Z) / CAM_Z;
 
 fetch('textures/poly_haven_studio_1k.hdr.b64.txt')
   .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); })
@@ -459,8 +483,17 @@ fetch('textures/poly_haven_studio_1k.hdr.b64.txt')
       hdr.mapping = THREE.EquirectangularReflectionMapping;
       scene.environment = hdr;
       lensUniforms.tEnv.value = hdr;
-      lensUniforms.uEnvOn.value = 1;
+      // Start the environment at nothing and let the loop ramp it up while the stand-in ambient goes
+      // down, rather than switching both at once. uEnvOn rides the same ramp, so the glass picks up
+      // the room's reflections at the same rate as the paper picks up its light.
+      scene.environmentIntensity = 0;
+      envFading = true;
       URL.revokeObjectURL(url);
+    }, undefined, (err) => {
+      // Without this the blob URL leaks and a bad decode is silent: uEnvOn stays 0, the glass
+      // reflects nothing, and nothing says why. The fetch's own .catch cannot see a loader failure.
+      URL.revokeObjectURL(url);
+      console.error('Paper Lens: the room HDR did not decode; the glass will not reflect the room.', err);
     });
   })
   .catch((err) => console.error('Paper Lens: textures/poly_haven_studio_1k.hdr.b64.txt did not load.', err));
@@ -477,12 +510,27 @@ function resize() {
   const vh = 2 * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * CAM_Z;
   view = { w: vh * cam.aspect, h: vh };
   page.scale.set(view.w * PAGE_FILL, view.h * PAGE_FILL, 1);
-  rtPage.setSize(Math.floor(w * DPR), Math.floor(h * DPR));
+  /* The lens samples rtPage, never pageCanvas, and it samples it in screen space: at zoom z a source
+     texel is stretched over z screen pixels, so at screen resolution magnified print is soft, and the
+     zoom chip goes to 4.5x. The high-resolution pageCanvas below does not help with that, because the
+     lens never reads it. So rtPage is supersampled, at 2x linear, capped so the supersample does not
+     push the long side past MAX_RT -- the cost is the square of the factor and this pass runs every
+     frame. MAX_RT never shrinks the target below the screen, which would soften the whole view to
+     sharpen one patch, so a screen already past 4096 gets no supersample and is no worse than before.
+     At 4.5x zoom one texel then covers 2.25 screen pixels on a phone or a laptop and still 4.5 on a
+     1440p retina display; fully sharp everywhere would need 20x the screen's pixels. Measured across
+     five screen shapes by check 6 in checks/lens-check.mjs. */
+  const MAX_RT = 4096;
+  const pageSS = Math.max(1, Math.min(2, MAX_RT / Math.max(w * DPR, h * DPR)));
+  rtPage.setSize(Math.floor(w * DPR * pageSS), Math.floor(h * DPR * pageSS));
   renderer.getDrawingBufferSize(lensUniforms.uRes.value);
   lensR = Math.min(view.w, view.h) * 0.16;
   glass.scale.setScalar(lensR);
   caustic.scale.setScalar(lensR * 0.5);
-  // The page texture: enough pixels that magnified print stays sharp.
+  /* The page texture, at about twice the screen. This is the detail the supersampled rtPage above has
+     to resample, so it has to be at least as fine -- but on its own it does nothing for magnification,
+     because the lens samples rtPage and never this canvas. The comment here used to claim it was what
+     kept magnified print sharp, which was never true. */
   const texW = Math.min(4096, Math.round(w * DPR * 2));
   pageCanvas.width = texW;
   pageCanvas.height = Math.round(texW * (h / w));
@@ -492,22 +540,33 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 resize();
-// Repaint once the newspaper faces load, so the canvas text is not stuck in fallback fonts.
-Promise.all([
-  document.fonts.load(`400 40px ${BLACKLETTER}`),
-  document.fonts.load(`900 40px ${DISPLAY}`),
-  document.fonts.load(`400 16px ${SERIF}`),
-  document.fonts.load(`italic 400 16px ${SERIF}`),
-]).then(resize, () => {});
+/* Draw the type once the newspaper faces are ready. Until then paintPaper lays down blank newsprint,
+   so the columns are never reflowed in front of the reader. The timeout is the other half of that: if
+   a face fails or the network stalls, the text still appears -- in a fallback, which is worse than the
+   right face and far better than a permanently empty page. */
+const FONT_WAIT = 3000;
+Promise.race([
+  Promise.all([
+    document.fonts.load(`400 40px ${BLACKLETTER}`),
+    document.fonts.load(`900 40px ${DISPLAY}`),
+    document.fonts.load(`400 16px ${SERIF}`),
+    document.fonts.load(`italic 400 16px ${SERIF}`),
+  ]),
+  new Promise((done) => setTimeout(done, FONT_WAIT)),
+]).catch(() => {}).then(() => { fontsReady = true; resize(); });
 
 /* ---------- controls ---------- */
 const target = new THREE.Vector2(-0.12, 0.18);   // in view fractions; starts over the headline
 const pos = new THREE.Vector2(-0.12, 0.18);
 let lastPointer = -1e9;
-canvas.addEventListener('pointermove', (e) => {
+function aimAt(e) {
   target.set(e.clientX / window.innerWidth - 0.5, 0.5 - e.clientY / window.innerHeight);
   lastPointer = performance.now();
-});
+}
+canvas.addEventListener('pointermove', aimAt);
+// A touch or pen only sends pointermove once it is down, so without this a tap never moved the glass
+// and the idle drift carried on under the finger.
+canvas.addEventListener('pointerdown', aimAt);
 const zoomOut = document.getElementById('zoom-out'), zoomIn = document.getElementById('zoom-in'), zoomV = document.getElementById('zoom-v');
 function setZoom(z) {
   lensUniforms.uZoom.value = THREE.MathUtils.clamp(Math.round(z * 10) / 10, 1.4, 4.5);
@@ -530,10 +589,25 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   const still = reduceMotion.matches;
   if (!still) t += dt;
+  // Crossfade the room in over ENV_FADE seconds. Instant under reduced motion: a brightness ramp is
+  // motion too, and the point there is to arrive settled rather than to animate getting there.
+  if (envFading && envFade < 1) {
+    envFade = still ? 1 : Math.min(1, envFade + dt / ENV_FADE);
+    scene.environmentIntensity = envFade;
+    fill.intensity = ENV_FILL * (1 - envFade);
+    lensUniforms.uEnvOn.value = envFade;
+    if (envFade >= 1) envFading = false;
+  }
   // Idle for 4 s: the glass drifts slowly across the headline and the lead story.
   if (!still && performance.now() - lastPointer > 4000) target.set(-0.12 + Math.sin(t * 0.18) * 0.22, 0.12 + Math.sin(t * 0.13 + 1) * 0.16);
   pos.lerp(target, still ? 1 : 1 - Math.exp(-dt * 10));
-  const x = pos.x * view.w, y = pos.y * view.h;
+  /* `view` is the view's size at the page, z = 0, which is CAM_Z away. The glass sits at LENS_Z,
+     1.1 nearer, where the view is narrower by (CAM_Z - LENS_Z) / CAM_Z. Multiplying the pointer
+     fraction by the page's width put the glass 1 / 0.89 = 12.4% further from the centre than the
+     cursor, so the two drifted apart toward the edges. LENS_VIEW is that ratio. The caustic and
+     uBelow still use this same x and y, which is what keeps the bright spot and the magnified patch
+     under the glass rather than under the cursor -- as a real glass held above paper behaves. */
+  const x = pos.x * view.w * LENS_VIEW, y = pos.y * view.h * LENS_VIEW;
   glass.position.set(x, y, LENS_Z);
   caustic.position.set(x + FOCUS.x, y + FOCUS.y, 0.02);
   // Screen positions the lens shader needs.
