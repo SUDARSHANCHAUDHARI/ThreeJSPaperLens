@@ -409,11 +409,10 @@ const lensMat = new THREE.ShaderMaterial({
     }
   `,
 });
-lensMat.shadowSide = THREE.DoubleSide;   // the glass disc faces the lamp; its shadow is where the focused light comes from
+/* glass:start -- extracted and run by checks/shadow-check.mjs; keep this marker pair */
 const glass = new THREE.Group();
 scene.add(glass);
 const lensDisc = new THREE.Mesh(new THREE.CircleGeometry(1, 128), lensMat);
-lensDisc.castShadow = true;
 glass.add(lensDisc);
 const brass = new THREE.MeshPhysicalMaterial({ color: 0xb48a4a, metalness: 1, roughness: 0.28, clearcoat: 0.4, clearcoatRoughness: 0.2 });
 const rim = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.07, 24, 160), brass);
@@ -426,11 +425,30 @@ grip.position.y = -2.2;
 const cap = new THREE.Mesh(new THREE.SphereGeometry(0.11, 24, 16), brass);
 cap.position.y = -3.05;
 handle.add(ferrule, grip, cap);
-for (const m of [rim, ferrule, grip, cap]) m.castShadow = true;
 handle.rotation.z = Math.PI / 5;   // handle out to the lower right, the way a right hand holds it
 glass.add(handle);
+
+/* The glass casts its shadow through this stand-in rather than through itself. The shadow map is
+   filled once a frame during the page-layer pass (see the draw loop), r170 skips any caster that is
+   not on the camera's layers (WebGLShadowMap, renderObject), and every part of the glass is on
+   layer 0 -- so `castShadow` on the glass read as correct and cast nothing at all. The clone is on
+   the page layer and carries castShadow in its place: the same geometry, riding the real group, so
+   it follows every move and every resize. It writes neither colour nor depth, so the page texture
+   gets the shadow without the glass itself in it. shadowSide is explicit because r170 flips a
+   FrontSide material to BackSide for the depth pass, which would cull the flat lens disc -- the one
+   caster that matters -- and drop its shadow again. */
+const shadowOnly = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, shadowSide: THREE.DoubleSide });
+const shadowGlass = glass.clone();
+shadowGlass.position.set(0, 0, 0);   // the parent places and scales it; identity here, or that happens twice
+shadowGlass.scale.setScalar(1);
+shadowGlass.traverse((o) => {
+  o.layers.set(PAGE);
+  if (o.isMesh) { o.material = shadowOnly; o.castShadow = true; }
+});
+glass.add(shadowGlass);
 const LENS_Z = 1.1;
 glass.position.z = LENS_Z;
+/* glass:end */
 
 fetch('textures/poly_haven_studio_1k.hdr.b64.txt')
   .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); })
