@@ -46,10 +46,10 @@ Requirements: a current browser with WebGL 2, an internet connection, and a stat
 
 ## How It Works
 
-- **Page.** A canvas, sized at about twice the screen's pixels so magnified print stays sharp, painted with the newspaper (the paper's fibre speckle is still painted) and used as a texture on a matte `MeshStandardMaterial` plane covering 92% of the view. It is repainted after the web fonts load.
+- **Page.** A canvas, sized at about twice the screen's pixels (up to 4096 wide, or 8192 on a screen wider than that), painted with the newspaper (the paper's fibre speckle is still painted) and used as a texture on a matte `MeshStandardMaterial` plane covering 92% of the view. It is repainted after the web fonts load.
 - **Desk.** A plane with Poly Haven "Wood Table Worn" colour, normal (OpenGL) and roughness maps from `textures/`; one 55 cm tile spans about 9.2 units, next to a page about 57 cm wide.
 - **Light.** `textures/poly_haven_studio_1k.hdr.b64.txt` is the Poly Haven "Poly Haven Studio" HDR, stored as base64 text. The page decodes it, hands it to `RGBELoader` as a blob URL and sets it as `scene.environment`, turned so the photo's ceiling is above the desk and its brightest lamp is upper left. A `DirectionalLight` from that lamp casts the glass's shadow. `NeutralToneMapping` at exposure 0.85 keeps the approved newsprint tone.
-- **Two passes per frame.** The page, desk, caustic and lamp sit on their own camera layer and are rendered into a `WebGLRenderTarget` first; then the whole scene, including the glass, is rendered to the screen. The shadow map is updated once per frame and shared by both passes.
+- **Two passes per frame.** The page, desk, caustic and lamp sit on their own camera layer and are rendered into a `WebGLRenderTarget` first, with the camera framed on just the square under the glass; then the whole scene, including the glass, is rendered to the screen. The shadow map is updated once per frame and shared by both passes.
 - **Lens.** A disc with a `ShaderMaterial`. For each pixel it samples the page texture around the point directly under the lens, scaled down by the magnification, with extra stretch toward the rim and separate scales for red, green and blue. A domed normal reflects the room photo with glass's Fresnel, and the rim darkens where the glass is thick.
 
 ## References
