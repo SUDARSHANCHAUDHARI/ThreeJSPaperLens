@@ -38,8 +38,8 @@ Part of the ThreeJS series of glass studies (GlassGarden, TorusDrift, LiquidGlas
 ```sh
 git clone https://github.com/SUDARSHANCHAUDHARI/ThreeJSPaperLens.git
 cd ThreeJSPaperLens
-python3 -m http.server 8080
-# open http://localhost:8080
+python3 -m http.server -b 127.0.0.1 8080
+# open http://127.0.0.1:8080
 ```
 
 Requirements: a current browser with WebGL 2, an internet connection, and a static server such as the one above. The page fetches its HDR light from `textures/`, which browsers block for a file opened straight from disk. three.js and the fonts load from a CDN.
