@@ -71,16 +71,9 @@ Requirements: a current browser with WebGL 2, an internet connection, and a stat
 Served by the shared **threejs-sites** Cloudflare Worker at
 **https://paperlens-three.sudarshantechlabs.com**. A push to `main` does not deploy: after a change, redeploy from the `stl-edge` repo.
 
-| Setting | Value |
-| --- | --- |
-| Production branch | `main` |
-| Framework preset | None |
-| Build command | (empty, there is no build) |
-| Build output directory | `/` |
+The Worker adds the security headers from `_headers`. There is no `_redirects`: it is one page with no routes.
 
-`_headers` adds the security headers. There is no `_redirects`: it is one page with no routes.
-
-**Visit counter.** `functions/api/visits.js` is a Cloudflare Pages Function at `/api/visits` (GET reads, POST adds one). The page counts one visit per browser per day and shows the total in the top-right corner. The count is stored in the shared D1 database `sudarshantechlabs-visits`, bound to the Pages project as `DB`, in the row `paperlens`; the table creates itself. Without the binding, or on a local server, the counter simply stays hidden.
+**Visit counter.** The same Worker answers `/api/visits` (GET reads, POST adds one). The page counts one visit per browser per day and shows the total in the top-right corner. The count is stored in the shared D1 database `sudarshantechlabs-visits`, bound to the Worker as `DB`, in the row `paperlens`; the table creates itself. On a local server there is no `/api/visits`, so the counter stays hidden. `functions/api/visits.js` is the older Cloudflare Pages version of this endpoint; it is kept in the repo but not deployed.
 
 ## License
 
