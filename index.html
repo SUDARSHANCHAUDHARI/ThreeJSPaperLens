@@ -51,6 +51,14 @@ canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; t
 }
 .visits { right: 16px; top: 16px; }
 @media (max-width: 520px) { .visits { font-size: .7rem; padding: 4px 10px; } }
+/* On a phone the newspaper runs down behind the hint, so it gets the zoom control's background and sits above it. */
+@media (max-width: 520px) {
+  .hint {
+    right: 16px; bottom: calc(72px + env(safe-area-inset-bottom, 0px)); max-width: none;
+    padding: 8px 14px; border-radius: 16px; background: var(--chip); border: 1px solid var(--edge);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  }
+}
 </style>
 </head>
 <body>
