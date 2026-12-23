@@ -106,38 +106,87 @@ console.log(`paper: photo ${(E / Math.PI).toFixed(3)} + lamp ${(keyI * LAMP.z / 
   console.log(`aim ok: the glass centre projects onto the pointer at 25 positions, worst error ${worst.toExponential(1)} of the screen (LENS_VIEW ${LENS_VIEW.toFixed(4)})`);
 }
 
-// 6. rtPage is supersampled. The lens samples rtPage in screen space and divides the offset by the
-//    zoom, so at zoom z one source texel covers z screen pixels: at screen resolution, magnified
-//    print is soft. The high-resolution pageCanvas does not help, because the lens never samples it.
-//    This check reads the page's own factor and holds it between useful and affordable.
+// 6. rtPage holds only the square under the glass, at the lens's own resolution. The lens magnifies, so
+//    the target must be drawn magnified (one texel per screen pixel at the lens centre), must contain
+//    every point the shader reads, and must be addressed by the shader the way the camera drew it. This
+//    runs the page's own frameLensTarget, canvasWidth and sizing lines with a real three.js camera.
+//    --control-reach shrinks LENS_REACH so the rim reads outside the target. --control-canvas holds the
+//    canvas at 4096, which leaves a 1440p retina screen with less print than a laptop.
 {
-  const m = src.match(/const pageSS = Math\.max\(1, Math\.min\(([\d.]+), MAX_RT \/ Math\.max\(w \* DPR, h \* DPR\)\)\);/);
-  assert.ok(m, 'the pageSS supersample factor was not found in resize(); the lens would sample rtPage at screen resolution');
-  const capFactor = Number(m[1]);
-  const MAX_RT = Number(src.match(/const MAX_RT = (\d+);/)[1]);
-  assert.ok(src.includes('rtPage.setSize(Math.floor(w * DPR * pageSS), Math.floor(h * DPR * pageSS));'), 'rtPage no longer uses pageSS');
-  assert.ok(capFactor > 1 && capFactor <= 2, `pageSS cap ${capFactor} should be above 1 (or it does nothing) and at most 2 (cost is its square)`);
-  const zoomMax = Number(src.match(/clamp\(Math\.round\(z \* 10\) \/ 10, [\d.]+, ([\d.]+)\)/)[1]);
+  const LENS_REACH_PAGE = Number(cut(/const LENS_REACH = [\d.]+;/, 'LENS_REACH').match(/= ([\d.]+)/)[1]);
+  const LENS_REACH = process.argv.includes('--control-reach') ? 1.2 : LENS_REACH_PAGE;
+  const frame = cut(/function frameLensTarget\([\s\S]*?\n}\n/, 'frameLensTarget');
+  const canvasSrc = cut(/function canvasWidth\([\s\S]*?\n}\n/, 'canvasWidth');
+  const frameLensTarget = new Function('LENS_REACH', `${frame}; return frameLensTarget;`)(LENS_REACH);
+  const canvasWidth = process.argv.includes('--control-canvas')
+    ? (w, h, dpr) => Math.min(4096, Math.round(w * dpr * 2))
+    : new Function(`${canvasSrc}; return canvasWidth;`)();
+  const sizing = cut(/const lensPx = [^\n]+\n\s*const side = [^\n]+\n/, 'the lens target size');
+  const sideFor = new Function('lensR', 'view', 'LENS_VIEW', 'lensUniforms', 'LENS_REACH', `${sizing}; return { lensPx, side };`);
+  assert.ok(src.includes('rtPage.setSize(side, side);'), 'rtPage is no longer sized from the lens');
+  assert.ok(src.includes('generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter'), 'rtPage has no mipmaps: the stretched rim will shimmer');
+  assert.ok(src.includes('cam.clearViewOffset();'), 'the camera keeps the lens framing for the screen pass');
+  for (const ch of ['d / fr * stretch / uSpan', 'd / uZoom * stretch / uSpan', 'd / fb * stretch / uSpan']) {
+    assert.ok(src.includes(`texture2D(tPage, 0.5 + ${ch})`), `the shader no longer addresses rtPage as ${ch}`);
+  }
+  const bulge = Number(cut(/float stretch = 1\.0 \+ [\d.]+ \* r \* r;/, 'stretch').match(/\+ ([\d.]+)/)[1]);
+  const fringe = Number(cut(/float fr = uZoom \* \(1\.0 \+ [\d.]+ \* r \* r\)/, 'the colour fringe').match(/\+ ([\d.]+) \*/)[1]);
+  const [zoomMin, zoomMax] = cut(/clamp\(Math\.round\(z \* 10\) \/ 10, [\d.]+, [\d.]+\)/, 'the zoom range').match(/[\d.]+/g).slice(-2).map(Number);
+  const num = (re) => Number(src.match(re)[1]);
+  const CAM_Z = num(/const CAM_Z = ([\d.]+);/), LENS_Z = num(/const LENS_Z = ([\d.]+);/), FOV = num(/new THREE\.PerspectiveCamera\(([\d.]+),/);
+  const LENS_VIEW = (CAM_Z - LENS_Z) / CAM_Z;
+
   const rows = [];
   for (const [w, h, dpr] of [[390, 844, 3], [768, 1024, 2], [1440, 900, 2], [2560, 1440, 2], [5120, 2880, 2]]) {
-    const DPR = Math.min(dpr, 2);
-    const screenLong = Math.max(w, h) * DPR;
-    const ss = Math.max(1, Math.min(capFactor, MAX_RT / screenLong));
-    const long = Math.floor(screenLong * ss);
-    // MAX_RT caps the supersample; it never shrinks the target below screen resolution, because that
-    // would soften the whole view to sharpen the magnified patch. So on a screen already past MAX_RT
-    // the factor is 1 and the target is the screen's own size -- no worse than before this change.
-    assert.ok(long <= Math.max(screenLong, MAX_RT) + 1, `${w}x${h} dpr ${dpr}: rtPage's long side ${long} beats both MAX_RT ${MAX_RT} and the screen's ${screenLong}`);
-    assert.ok(ss >= 1, `${w}x${h} dpr ${dpr}: supersample ${ss} would sample the page below screen resolution`);
-    // A screen with room for the full factor must get it.
-    if (screenLong * capFactor <= MAX_RT) assert.equal(ss, capFactor, `${w}x${h} dpr ${dpr} has room for ${capFactor}x but got ${ss}`);
-    rows.push({ what: `${w}x${h}@${dpr}`, ss, long, texels: zoomMax / ss });
+    const DPR = Math.min(dpr, 2), bw = Math.floor(w * DPR), bh = Math.floor(h * DPR);
+    const cam = new THREE.PerspectiveCamera(FOV, w / h, 0.1, 50);
+    cam.position.set(0, 0, CAM_Z);
+    cam.updateMatrixWorld();
+    const vh = 2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)) * CAM_Z;
+    const view = { w: vh * cam.aspect, h: vh };
+    const lensR = Math.min(view.w, view.h) * 0.16;
+    const { lensPx, side } = sideFor(lensR, view, LENS_VIEW, { uRes: { value: { y: bh } } }, LENS_REACH_PAGE);
+    // The lens radius on screen as the loop measures it, in units of screen height.
+    const rad = (new THREE.Vector3(lensR, 0, LENS_Z).project(cam).x * 0.5) * cam.aspect;
+    assert.ok(Math.abs(rad * bh - lensPx) < 1e-6 * bh, `${w}x${h}: resize() sizes for a ${lensPx.toFixed(1)} px lens, the screen shows ${(rad * bh).toFixed(1)}`);
+    for (const zoom of [zoomMin, 2.4, zoomMax]) {
+      for (const [bx, by] of [[0.5, 0.5], [0.05, 0.9], [0.93, 0.12]]) {
+        const aspect = cam.aspect, span = new THREE.Vector2();
+        // The page points the camera will see, found before the camera is re-aimed.
+        const ray = new THREE.Raycaster(), floor = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+        const reads = [];
+        for (let a = 0; a < 16; a++) for (const r of [0, 0.5, 1]) {
+          const dx = Math.cos(a / 8 * Math.PI) * r * rad / aspect, dy = Math.sin(a / 8 * Math.PI) * r * rad;
+          const stretch = 1 + bulge * r * r;
+          for (const f of [zoom * (1 + fringe * r * r), zoom, zoom * (1 - fringe * r * r)]) {
+            const sx = bx + dx / f * stretch, sy = by + dy / f * stretch;   // screen point the lens shows there
+            ray.setFromCamera(new THREE.Vector2(sx * 2 - 1, sy * 2 - 1), cam);
+            reads.push({ world: ray.ray.intersectPlane(floor, new THREE.Vector3()), ox: dx / f * stretch, oy: dy / f * stretch });
+          }
+        }
+        frameLensTarget(cam, { x: bx, y: by }, rad, zoom, span);
+        assert.ok(Math.abs(cam.aspect - aspect) < 1e-12, 'framing the lens target changed cam.aspect');
+        for (const p of reads) {
+          const v = p.world.clone().project(cam);
+          const u = 0.5 + p.ox / span.x, t = 0.5 + p.oy / span.y;   // where the shader reads it
+          assert.ok(Math.abs(u - (v.x * 0.5 + 0.5)) < 1e-6 && Math.abs(t - (v.y * 0.5 + 0.5)) < 1e-6, `${w}x${h} at ${zoom}x: the shader reads (${u.toFixed(4)}, ${t.toFixed(4)}), the camera drew it at (${(v.x * 0.5 + 0.5).toFixed(4)}, ${(v.y * 0.5 + 0.5).toFixed(4)})`);
+          assert.ok(u >= 0 && u <= 1 && t >= 0 && t <= 1, `${w}x${h} at ${zoom}x: the lens reads outside rtPage (${u.toFixed(3)}, ${t.toFixed(3)})`);
+        }
+        cam.clearViewOffset();
+        // Texels per screen pixel at the lens centre: a screen pixel there is 1/zoom of a source pixel.
+        const density = side / (span.y * bh) / zoom;
+        assert.ok(density >= 1 - 1e-9 && density < 1.01, `${w}x${h} at ${zoom}x: ${density.toFixed(3)} texels per screen pixel, want 1`);
+      }
+    }
+    const texW = canvasWidth(w, h, DPR, 16384), texH = Math.round(texW * (h / w));
+    assert.ok(Math.max(texW, texH) <= 8192 && canvasWidth(w, h, DPR, 4096) <= 4096, `${w}x${h}: canvas ${texW}x${texH} is too large`);
+    const PAGE_FILL = num(/const PAGE_FILL = ([\d.]+)/);
+    rows.push({ what: `${w}x${h}@${dpr}`, side, texW, perTexel: (PAGE_FILL * bw) * zoomMax / texW });
   }
-  const gained = rows.filter((r) => r.ss > 1.4);
-  assert.ok(gained.length >= 3, `only ${gained.length} of ${rows.length} screen shapes get a useful supersample`);
-  const best = rows.reduce((a, b) => (a.texels < b.texels ? a : b));
-  assert.ok(best.texels < zoomMax / 1.4, 'rtPage is not meaningfully supersampled anywhere: magnified print stays screen resolution');
-  console.log(`page target ok: ${rows.map((r) => `${r.what} ${r.ss.toFixed(2)}x->${r.long}px`).join(', ')}; at ${zoomMax}x zoom one texel covers ${best.texels.toFixed(2)}-${Math.max(...rows.map((r) => r.texels)).toFixed(2)} screen pixels (was ${zoomMax} everywhere)`);
+  const laptop = rows[2], qhd = rows[3];
+  assert.ok(qhd.perTexel < laptop.perTexel * 1.5, `at ${zoomMax}x one canvas texel covers ${qhd.perTexel.toFixed(2)} screen pixels on a 1440p retina screen against ${laptop.perTexel.toFixed(2)} on a laptop`);
+  assert.ok(rows.slice(0, 3).every((r) => r.texW <= 4096), 'phones and laptops should keep the 4096 canvas');
+  console.log(`lens target ok: ${rows.map((r) => `${r.what} ${r.side}px, canvas ${r.texW}, ${r.perTexel.toFixed(2)} px/texel at ${zoomMax}x`).join('; ')}; 1 target texel per screen pixel at the lens centre, every read inside the target`);
 }
 
 // 7. The paper's brightness does not change when the HDR arrives. Until then scene.environment is
